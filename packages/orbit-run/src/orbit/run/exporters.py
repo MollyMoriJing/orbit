@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from atif.v2 import (
+    Action,
     ContentPart,
     Step,
 )
 from pydantic import BaseModel, ConfigDict
 
-from orbit.core.context_replay import active_context
+from orbit.core.context_replay import apply_context_step
 from orbit.core.errors import IncompleteTrainingDataError
 from orbit.core.result import ResultRecord
 from orbit.core.trajectory import (
@@ -23,13 +27,113 @@ from orbit.core.trajectory import (
 from orbit.core.verdict import FINAL_STATUSES, Status
 
 __all__ = [
+    "ComputerUseSample",
     "PrimeRlSample",
+    "computer_use_samples",
     "harbor_result",
     "harbor_trajectory",
     "prime_rl_samples",
     "prime_verifiers_record",
     "scalar_reward",
 ]
+
+
+class ComputerUseSample(BaseModel):
+    """Public ATIF context and the next decision. Media remain episode-relative."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    context: tuple[Step, ...]
+    target: Step
+
+
+def _check_screenshot(episode: Path, part: ContentPart, checked: set[tuple[str, int]]) -> None:
+    source = part.source
+    if not source or not source.uri or source.media_type != "image/png":
+        raise IncompleteTrainingDataError("invalid screenshot reference")
+    match = re.fullmatch(r"blobs/image/sha256-([0-9a-f]{64})\.png", source.uri)
+    if not match or source.digest != f"urn:sha256:{match[1]}" or source.size_bytes is None:
+        raise IncompleteTrainingDataError("invalid screenshot reference")
+    key = (source.uri, source.size_bytes)
+    if key in checked:
+        return
+    try:
+        path = (episode / source.uri).resolve(strict=True)
+        if not path.is_relative_to(episode):
+            raise IncompleteTrainingDataError("invalid screenshot reference")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != match[1] or path.stat().st_size != source.size_bytes:
+            raise IncompleteTrainingDataError("corrupt screenshot")
+    except OSError as exc:
+        raise IncompleteTrainingDataError("missing screenshot") from exc
+    checked.add(key)
+
+
+def _native_ids(step: Step) -> Step:
+    """Undo trajectory-local scoping consistently for action markers and results."""
+    ids = {
+        a.action_id: native
+        for a in step.actions
+        if (native := (a.extensions or {}).get(ORBIT, {}).get("native_action_id"))
+    }
+    if not ids:
+        return step
+    return step.model_copy(
+        update={
+            "content": [
+                p.model_copy(update={"action_id": ids[p.action_id]}) if p.action_id in ids else p
+                for p in step.content
+            ],
+            "actions": [
+                a.model_copy(update={"action_id": ids[a.action_id]}) if a.action_id in ids else a
+                for a in step.actions
+            ],
+        }
+    )
+
+
+def _decision(step: Step) -> Step:
+    return Step(
+        step_id=step.step_id,
+        source="agent",
+        content=step.content,
+        actions=[
+            Action(type=a.type, action_id=a.action_id, name=a.name, arguments=a.arguments)
+            for a in step.actions
+        ],
+    )
+
+
+def computer_use_samples(episode: Path) -> Iterator[ComputerUseSample]:
+    """Replay decisions from the root ATIF trajectory and its image blobs alone.
+
+    Tool declarations are shared in trajectory.agent.tools. A decision cannot
+    include its own outputs or a provider boundary delivered with its response.
+    """
+    episode = episode.resolve()
+    entry = AtifTrajectory.from_jsonl((episode / "trajectory.jsonl").read_bytes()).root
+    agent = entry.trajectory.agent
+    if agent.name != "computer-use" or not agent.tools:
+        raise IncompleteTrainingDataError(
+            "expected a computer-use trajectory with tool definitions"
+        )
+    history: list[Step] = []
+    checked: set[tuple[str, int]] = set()
+    for recorded in entry.steps:
+        step = _native_ids(recorded)
+        if step.source == "agent" and not step.compaction and not step.original_trajectory_id:
+            yield ComputerUseSample(context=tuple(history), target=_decision(step))
+        if recorded is entry.steps[-1]:
+            # No later decision consumes this observation or provider boundary.
+            return
+        for parts in (step.content, *(a.output for a in step.actions)):
+            for part in parts:
+                if part.type == "image":
+                    _check_screenshot(episode, part, checked)
+        try:
+            apply_context_step(history, step)
+        except ValueError as exc:
+            raise IncompleteTrainingDataError(str(exc)) from exc
 
 
 class PrimeRlSample(BaseModel):
@@ -234,12 +338,13 @@ def prime_rl_samples(
 def _training_steps(trajectory: AtifTrajectory) -> Iterator[tuple[Step, bool]]:
     for entry in trajectory.trajectories:
         has_media = False
-        for index, step in enumerate(entry.steps):
+        history: list[Step] = []
+        for step in entry.steps:
+            try:
+                apply_context_step(history, step)
+            except ValueError as exc:
+                raise IncompleteTrainingDataError(str(exc)) from exc
             if step.compaction:
-                try:
-                    history = active_context(entry.steps[: index + 1])
-                except ValueError as exc:
-                    raise IncompleteTrainingDataError(str(exc)) from exc
                 has_media = any(_has_media(item) for item in history)
                 continue
             if step.source == "agent" and not step.original_trajectory_id and step.metrics:

@@ -737,6 +737,12 @@ def _recorded(
         problems.append(
             f"the trajectory attributes {len(shots)} calls of {names} to the screenshot"
         )
+    elif not (
+        shots[0].canonical.extension
+        and shots[0].canonical.extension.namespace == f"{ORBIT}.desktop"
+        and shots[0].canonical.extension.data == {"type": "screenshot"}
+    ):
+        problems.append("the desktop screenshot lacks canonical desktop semantics")
     replies = [text_of(step) for step in steps if step.source == "agent"]
     if not replies or replies[-1] != FINAL:
         problems.append(f"the last reply is {replies[-1] if replies else None!r}")

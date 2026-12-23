@@ -14,6 +14,7 @@ import pytest
 import zstandard
 
 from orbit.core.trajectory import AtifTrajectory
+from orbit.run.desktop_actions import DESKTOP
 from orbit.run.harnesses import openclaw_cli
 from orbit.run.harnesses.base import STDOUT_PATH, mirrored_store
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
@@ -45,6 +46,23 @@ SHIPPED = (
     OpenCodeHarness(),
 )
 WORKSPACE_ROOT = sibling_checkout("ale-tasks-base").parent
+
+
+def desktop_action_types(steps: list[dict[str, Any]]) -> set[str]:
+    """One native call can expand into several desktop inputs."""
+    kinds = set()
+    for step in steps:
+        if step.get("original_trajectory_id"):
+            continue
+        if any(p["type"] == "image" for p in step.get("content", [])):
+            kinds.add("screenshot")
+        for call in step.get("actions", []):
+            action = call.get("canonical") or {}
+            for item in action.get("multi", {}).get("actions", [action]):
+                ext = item.get("extension", {})
+                if ext.get("namespace") == DESKTOP:
+                    kinds.add(ext["data"]["type"])
+    return kinds
 
 
 def task_path(variable: str, default: Path) -> Path:

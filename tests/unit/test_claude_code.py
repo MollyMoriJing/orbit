@@ -401,7 +401,7 @@ def test_stream_json_parser_preserves_atif_tool_grouping_and_parse_issues(
     ]
     cua = agent.actions[2]
     assert (cua.canonical.mcp.server_name, cua.canonical.mcp.tool_name) == ("cua-desktop", "click")
-    assert cua.extensions[ORBIT]["normalized_action"]["type"] == "click"
+    assert cua.canonical.extension.data["type"] == "click"
     assert first.root.session_id == "session-1"
     assert first.root.trajectory.extensions[ORBIT]["parse_issues"][0]["reason"] == "malformed_json"
 

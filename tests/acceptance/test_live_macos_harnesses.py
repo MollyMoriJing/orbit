@@ -21,7 +21,7 @@ import pytest
 from orbit.core.config import LoggingPolicy, load_run_config
 from orbit.core.harness import EffectiveAgentResources
 from orbit.core.taskspec import OperatingSystem
-from orbit.core.trajectory import ORBIT, AtifTrajectory
+from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.cli.tasks import PRESET_DIR
 from orbit.run.episode import run_episode
@@ -35,7 +35,7 @@ from orbit.run.tasksets.manifest import load_task_folder
 from orbit.run.tools import resolved_cua_desktop
 from tests.support import MACOS_RUNTIME_BUILD, provider_registry, write_task
 
-from .trajectory import LIVE, native_session_file, trajectory_mcp_calls
+from .trajectory import LIVE, desktop_action_types, native_session_file, trajectory_mcp_calls
 
 pytestmark = [pytest.mark.needs_orchard, pytest.mark.needs_gui, pytest.mark.needs_llm, LIVE]
 
@@ -134,8 +134,7 @@ async def test_macos_harness_completes_task_and_records_tools(tmp_path: Path, na
     ).root.model_dump(mode="json", exclude_none=True)
     steps = trajectory["steps"]
     if policy:
-        calls = [call for step in steps for call in step.get("actions") or ()]
-        kinds = {call["extensions"][ORBIT]["normalized_action"]["type"] for call in calls}
+        kinds = desktop_action_types(steps)
         assert {"screenshot", "type", "key"} <= kinds
     else:
         screenshots = [

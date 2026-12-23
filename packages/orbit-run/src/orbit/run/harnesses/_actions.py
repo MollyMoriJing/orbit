@@ -15,6 +15,8 @@ from atif.v2 import (
 )
 
 from orbit.core.trajectory import ORBIT
+from orbit.run.desktop_actions import desktop_mcp
+from orbit.run.tools import CUA_DESKTOP_NAME
 
 _BUILTIN = atif.BuiltinActionNormalizer()
 _ALIASES = {
@@ -55,16 +57,17 @@ def cli_action(
         extensions={ORBIT: details} if details else None,
     )
     if mcp and mcp.get("server") and mcp.get("tool"):
-        return action.model_copy(
-            update={
-                "canonical": CanonicalAction(
-                    type="mcp_tool",
-                    mcp=CanonicalMcpProvenance(server_name=mcp["server"], tool_name=mcp["tool"]),
-                )
-            }
-        )
-    # A server may expose a tool called "read" with entirely different semantics.
-    if name.startswith("mcp__"):
+        provenance = CanonicalMcpProvenance(server_name=mcp["server"], tool_name=mcp["tool"])
+        canonical = None
+        if mcp["server"] == CUA_DESKTOP_NAME:
+            canonical = desktop_mcp(mcp["tool"], arguments)
+        if canonical:
+            canonical = canonical.model_copy(update={"mcp": provenance})
+        else:
+            canonical = CanonicalAction(type="mcp_tool", mcp=provenance)
+        return action.model_copy(update={"canonical": canonical})
+    # The native adapter knows whether a name is recoverable (e.g. shortened with a hash).
+    if mcp or name.startswith("mcp__"):
         return action
     try:
         canonical = _canonical(action, arguments)

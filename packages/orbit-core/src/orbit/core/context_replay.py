@@ -27,9 +27,9 @@ def remove_images(ids: Iterable[int]) -> list[CompactionInfo]:
     ]
 
 
-def replace_prefix(prefix: Sequence[Step], summary: str) -> list[CompactionInfo]:
-    """Plan an atomic update after summarization succeeds. Charge only the final step."""
-    if not prefix or not summary.strip():
+def replace_prefix(prefix: Sequence[Step], summary: str | None) -> list[CompactionInfo]:
+    """Plan a prefix update. None denotes a provider boundary with hidden state."""
+    if not prefix or (summary is not None and not summary.strip()):
         raise ValueError("a replacement needs a prefix and a nonempty summary")
     ranges = _ranges(step.step_id for step in prefix)
     first = prefix[0].step_id
@@ -64,33 +64,38 @@ def active_context(steps: Iterable[Step]) -> list[Step]:
     """
     active: list[Step] = []
     for step in steps:
-        info = step.compaction
-        if info is None:
-            active.append(step)
-            continue
-        boundary = info.boundary
-        if boundary not in {"append", "replace", "truncate", REMOVE_IMAGES}:
-            raise ValueError(f"unknown context boundary at step {step.step_id}")
-        if boundary in {"append", "replace"} and not (info.summary or "").strip():
-            raise ValueError(f"opaque summary at step {step.step_id}")
-        if boundary == "append":
-            active.append(step)
-            continue
-        start, end = info.step_id_start, info.step_id_end
-        if start is None or end is None or not 1 <= start <= end < step.step_id:
-            raise ValueError(f"unresolved compaction range at step {step.step_id}")
-        remaining = []
-        inserted = False
-        for item in active:
-            if not start <= item.step_id <= end:
-                remaining.append(item)
-            elif boundary == REMOVE_IMAGES:
-                if (clean := _without_images(item)) is not None:
-                    remaining.append(clean)
-            elif boundary == "replace" and not inserted:
-                remaining.append(step)
-                inserted = True
-        if boundary == "replace" and not inserted:
-            raise ValueError(f"replacement has no active target at step {step.step_id}")
-        active = remaining
+        apply_context_step(active, step)
     return active
+
+
+def apply_context_step(active: list[Step], step: Step) -> None:
+    """Advance the active prefix without mutating any step or prior snapshot."""
+    info = step.compaction
+    if info is None:
+        active.append(step)
+        return
+    boundary = info.boundary
+    if boundary not in {"append", "replace", "truncate", REMOVE_IMAGES}:
+        raise ValueError(f"unknown context boundary at step {step.step_id}")
+    if boundary in {"append", "replace"} and not (info.summary or "").strip():
+        raise ValueError(f"opaque summary at step {step.step_id}")
+    if boundary == "append":
+        active.append(step)
+        return
+    start, end = info.step_id_start, info.step_id_end
+    if start is None or end is None or not 1 <= start <= end < step.step_id:
+        raise ValueError(f"unresolved compaction range at step {step.step_id}")
+    remaining = []
+    inserted = False
+    for item in active:
+        if not start <= item.step_id <= end:
+            remaining.append(item)
+        elif boundary == REMOVE_IMAGES:
+            if (clean := _without_images(item)) is not None:
+                remaining.append(clean)
+        elif boundary == "replace" and not inserted:
+            remaining.append(step)
+            inserted = True
+    if boundary == "replace" and not inserted:
+        raise ValueError(f"replacement has no active target at step {step.step_id}")
+    active[:] = remaining

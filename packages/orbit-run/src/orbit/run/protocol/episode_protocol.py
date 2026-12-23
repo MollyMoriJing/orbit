@@ -38,6 +38,7 @@ from atif.v2 import (
 )
 
 from orbit.core.config import RunTimeouts
+from orbit.core.env import PolicyCommand
 from orbit.core.episode import (
     AgentTime,
     ArtifactSink,
@@ -2339,18 +2340,46 @@ class EpisodeProtocol:
         )
         instruction = self._given(ctx.spec.instruction)
         builder.add(source="user", content=instruction)
+
+        async def execute(action: PolicyCommand) -> ExecResult:
+            if action.name not in harness.extra_tools:
+                raise AgentError("extra tool disabled")
+            recorded = _RecordedSandbox(
+                ctx,
+                sandbox,
+                component=f"policy-{action.name}",
+                env={**ctx.variables.values.environment, **ctx.variables.agent},
+            )
+            argv = harness.extra_tools[action.name](action, ctx.spec.os)
+            result = await recorded.exec(
+                argv, identity=Identity.AGENT, cwd=ctx.session.workdir or ctx.home, timeout_sec=30
+            )
+            redact = Redactor(ctx.secrets)
+            return result.model_copy(
+                update={"stdout": redact(result.stdout), "stderr": redact(result.stderr)}
+            )
+
         async with SandboxEnv(
             sandbox,
+            execute=execute if harness.extra_tools else None,
+            screenshot_size=harness.screenshot_size,
             instruction=instruction,
             trajectory=builder,
             blobs=ctx.blobs,
             max_steps=self.max_steps,
             stall_limit=self.stall_limit,
         ) as env:
-            with _attributed(ctx):
-                closing = await harness.rollout(
-                    env, ctx.session.model_copy(update={"home": ctx.home})
+            try:
+                with _attributed(ctx):
+                    closing = await harness.rollout(
+                        env, ctx.session.model_copy(update={"home": ctx.home})
+                    )
+            except (asyncio.CancelledError, Exception):
+                self._persist_trajectory(
+                    ctx, _mark_incomplete(builder.build(), "agent_interrupted")
                 )
+                ctx.trajectory_written = True
+                raise
         if closing:
             builder.add(source="agent", content=closing)
         self._persist_trajectory(ctx, builder.build())
@@ -3231,14 +3260,15 @@ class EpisodeProtocol:
     ) -> tuple[AtifTrajectory, list[tuple[str, str, int]]]:
         """``trajectory`` redacted, its steps linked to the model calls the transport trace
         observed them make, and those links by call."""
-        calls = {
-            record["provider_response_id"]: record["call_id"]
+        receipts = {
+            record["provider_response_id"]: record
             for record in read_jsonl(ctx.run_dir / "trace.transport.jsonl").records
             if record.get("kind") == "call"
             and record.get("purpose", "agent") == "agent"
             and record.get("provider_response_id")
             and record.get("call_id")
         }
+        calls = {key: record["call_id"] for key, record in receipts.items()}
         links: list[tuple[str, str, int]] = []
         entries = []
         linked: set[str] = set()
@@ -3268,9 +3298,20 @@ class EpisodeProtocol:
                         exact = _exact_token_metrics(
                             ctx.run_dir, call_ids[0], consume=consume_tokens
                         )
+                        metrics = step.metrics or StepMetrics()
+                        if entry.trajectory.agent.name == "computer-use":
+                            receipt = receipts[provider_id]
+                            metrics = _merge_metrics(
+                                metrics,
+                                StepMetrics(
+                                    input_tokens=receipt.get("input_tokens"),
+                                    output_tokens=receipt.get("output_tokens"),
+                                    cache_read_tokens=receipt.get("cache_read_tokens"),
+                                    cache_write_tokens=receipt.get("cache_write_tokens"),
+                                ),
+                            )
                         if exact is not None:
-                            exact = _merge_metrics(step.metrics, exact)
-                        metrics = exact or step.metrics or StepMetrics()
+                            metrics = _merge_metrics(metrics, exact)
                         updates["metrics"] = metrics.model_copy(update={"response_id": provider_id})
                     step = step.model_copy(update=updates)
                     links.extend(

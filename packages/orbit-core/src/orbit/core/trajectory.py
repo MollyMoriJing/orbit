@@ -23,6 +23,7 @@ from atif.v2 import (
     ReasoningContent,
     Step,
     StepMetrics,
+    ToolDefinition,
     Trajectory,
     TrajectoryWithSteps,
 )
@@ -214,6 +215,7 @@ class TrajectoryBuilder:
         )
         step_id = previous.step_id if previous else len(self._steps) + 1
         seen: set[str] = set()
+        scoped_ids: dict[str, str] = {}
         for action in actions or ():
             key = action.action_id
             if key in seen:
@@ -228,15 +230,19 @@ class TrajectoryBuilder:
                 ext = dict(action.extensions or {})
                 ext[ORBIT] = {**ext.get(ORBIT, {}), "native_action_id": key}
                 action = action.model_copy(update={"action_id": scoped, "extensions": ext})
-                parts = [
-                    p.model_copy(update={"action_id": scoped}) if p.action_id == key else p
-                    for p in parts
-                ]
+                scoped_ids[key] = scoped
             self._ids.add(action.action_id)
             if result:
                 for child in result.children or ():
                     self.link_child(child, step_id, action.action_id)
             finished.append(action)
+        if scoped_ids:
+            parts = [
+                p.model_copy(update={"action_id": scoped_ids[p.action_id]})
+                if p.action_id in scoped_ids
+                else p
+                for p in parts
+            ]
         if pending:
             raise ValueError(f"unmatched tool results {sorted(pending)}")
         if previous:
@@ -274,6 +280,13 @@ class TrajectoryBuilder:
         else:
             self._steps.append(step)
         return step
+
+    def record_prompt(self, text: str, tools: list[ToolDefinition]) -> None:
+        """Finalize the instruction after the policy has measured its first frame."""
+        if not self._steps or self._steps[0].source != "user":
+            raise ValueError("missing initial user step")
+        self._steps[0] = self._steps[0].model_copy(update={"content": content_parts(text)})
+        self.agent = self.agent.model_copy(update={"tools": tools})
 
     def compact(
         self,

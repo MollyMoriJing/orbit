@@ -46,11 +46,24 @@ trajectory and step that own the call, including in child sessions.
 drops whole steps and `append` adds a summary. `orbit:remove_images` removes image parts
 from active content and action outputs, leaving the original steps and blobs intact.
 Inclusive ranges refer to original step IDs. Replay preserves current context order.
-Unknown boundaries, opaque summaries and missing replacement ranges prevent exact replay.
+A replacement can target a newer summary that precedes older retained turns in the
+active context. Disjoint ranges are truncated before replacing the range at the head.
+Only the summary step owns any separate inference. A boundary returned inside an agent
+response follows that decision and affects its successor. Unknown boundaries, opaque
+summaries and missing replacement ranges prevent exact replay.
+
+Desktop policies and the built-in desktop MCP server share the same action vocabulary.
+The ATIF canonical catalog has no desktop primitive. A canonical `extension` with
+namespace `org.agentslastexam.orbit.desktop` holds the normalized action, including
+coordinates on the inclusive 0–1000 grid and durations in milliseconds. A single tool
+call can expand into several ordered actions under `canonical.multi.actions`. Its
+original arguments, outcome and final image stay on the enclosing action. The initial
+screen is a system image without an invented tool call. The rendered prompt and
+`trajectory.agent.tools` each appear once before the first decision.
 
 Orbit-specific evidence uses `extensions["org.agentslastexam.orbit"]`. This includes
-`attachments`, `transport_call_ids`, `native_tool`, `native_action_id` and the existing
-desktop `normalized_action`. Root `parse_issues` describe unconverted evidence.
+`attachments`, `transport_call_ids`, `native_tool` and `native_action_id`.
+Root `parse_issues` describe unconverted evidence.
 `incomplete_reason` distinguishes `agent_interrupted`, `collection_failed` and
 `conversion_failed`. User steps mark `validation_round` or
 [`moved`](episode-protocol.md#moves) when a new turn starts. A continuing episode records

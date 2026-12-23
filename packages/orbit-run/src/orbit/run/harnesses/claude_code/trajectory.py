@@ -15,7 +15,6 @@ from atif.v2 import (
     ReasoningContent,
     StepMetrics,
 )
-from pydantic import ValidationError
 
 from orbit.core.blob import InlineText, MediaClass, media_class_for
 from orbit.core.errors import (
@@ -24,7 +23,6 @@ from orbit.core.errors import (
 from orbit.core.harness import (
     TrajectoryParseContext,
 )
-from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import (
     ORBIT,
     ActionResult,
@@ -50,7 +48,6 @@ from orbit.run.harnesses.base import (
     unconverted,
 )
 from orbit.run.recording import allows_utf8_charset, valid_trajectory_text
-from orbit.run.tools import CUA_DESKTOP_NAME
 
 PROJECTS = ".claude-config/projects"
 
@@ -395,13 +392,12 @@ def _parse_events(
                 ordered.append(ContentPart(type="action", action_id=call_id))
                 name = str(part.get("name") or "")
                 arguments = part.get("input") if isinstance(part.get("input"), dict) else {}
-                extra = _tool_extra(name, arguments)
                 calls.append(
                     cli_action(
                         action_id=call_id,
                         name=name,
                         arguments=arguments,
-                        extensions=extra,
+                        extensions=_mcp_extra(name),
                     )
                 )
                 if call_id in results:
@@ -701,19 +697,11 @@ def _event_ids(event: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(str(key) for key in (response, event.get("uuid")) if key))
 
 
-def _tool_extra(name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+def _mcp_extra(name: str) -> dict[str, Any] | None:
     if not name.startswith("mcp__"):
         return None
-    _, server, tool = [*name.split("__", 2), "", ""][:3]
-    orbit: dict[str, Any] = {"mcp": {"server": server, "tool": tool}}
-    if server == CUA_DESKTOP_NAME:
-        try:
-            action = _cua_action(tool, arguments)
-        except ValidationError:
-            action = None
-        if action is not None:
-            orbit["normalized_action"] = action.model_dump(mode="json", exclude_none=True)
-    return {ORBIT: orbit}
+    server, _, tool = name.removeprefix("mcp__").partition("__")
+    return {ORBIT: {"mcp": {"server": server, "tool": tool}}}
 
 
 def _text_of(event: dict[str, Any]) -> str:
@@ -810,42 +798,3 @@ def _content_text(value: str | list[ContentPart]) -> str:
     if isinstance(value, str):
         return value
     return "".join(part.text or "" for part in value if part.type == "text")
-
-
-def _cua_action(tool: str, arguments: dict[str, Any]) -> DesktopAction | None:
-    action_type = {
-        "screenshot": "screenshot",
-        "click": "click",
-        "mouse_move": "move",
-        "drag": "drag",
-        "mouse_down": "mouse_down",
-        "mouse_up": "mouse_up",
-        "scroll": "scroll",
-        "type": "type",
-        "key": "key",
-        "key_down": "key_down",
-        "key_up": "key_up",
-        "hold_key": "hold_key",
-        "cursor_position": "cursor_position",
-        "wait": "wait",
-    }.get(tool)
-    if action_type is None:
-        return None
-    coordinate = arguments.get("coordinate")
-    destination = None
-    if tool == "drag":
-        coordinate = arguments.get("start_coordinate")
-        destination = arguments.get("coordinate")
-    duration = arguments.get("duration")
-    return DesktopAction(
-        type=action_type,  # type: ignore[arg-type]
-        coordinate=coordinate,
-        to=destination,
-        text=arguments.get("text"),
-        keys=arguments.get("keys"),
-        button=arguments.get("button"),
-        clicks=arguments.get("clicks"),
-        direction=arguments.get("direction"),
-        amount=arguments.get("amount"),
-        duration_ms=round(float(duration) * 1000) if duration is not None else None,
-    )

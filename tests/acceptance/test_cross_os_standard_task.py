@@ -12,7 +12,7 @@ import pytest
 from orbit.core.config import LoggingPolicy
 from orbit.core.sandbox import Identity, SandboxRequest
 from orbit.core.taskspec import NetworkPolicy, OperatingSystem, Resources
-from orbit.core.trajectory import ORBIT, AtifTrajectory
+from orbit.core.trajectory import AtifTrajectory
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.gateway.server import Gateway
@@ -35,7 +35,7 @@ from tests.support import (
     write_task,
 )
 
-from .trajectory import LIVE, MODELS, llm_audit_evidence
+from .trajectory import LIVE, MODELS, desktop_action_types, llm_audit_evidence
 
 pytestmark = [pytest.mark.integration, pytest.mark.needs_docker]
 
@@ -443,18 +443,14 @@ async def test_real_llm_reads_and_edits_the_windows_desktop(tmp_path: Path) -> N
         json.loads(line)
         for line in (result.run_dir / "trace.transport.jsonl").read_text().splitlines()
     ]
-    calls = [call for step in trajectory["steps"] for call in step.get("actions") or ()]
-    actions = [call["extensions"][ORBIT]["normalized_action"] for call in calls]
-    assert any(action["type"] == "screenshot" for action in actions)
-    assert any(action["type"] in {"type", "key"} for action in actions)
+    kinds = desktop_action_types(trajectory["steps"])
+    assert "screenshot" in kinds and kinds & {"key", "type"}
     screenshots = [
-        content
+        part
         for step in trajectory["steps"]
-        for result_item in step.get("actions", [])
-        for content in (
-            result_item.get("output") if isinstance(result_item.get("output"), list) else ()
-        )
-        if content.get("type") == "image"
+        for parts in (step["content"], *(a["output"] for a in step["actions"]))
+        for part in parts
+        if part["type"] == "image"
     ]
     assert screenshots
     assert all((result.run_dir / item["source"]["uri"]).is_file() for item in screenshots)

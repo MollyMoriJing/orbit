@@ -264,3 +264,50 @@ def test_native_compaction_resolves_the_retained_step_against_active_history() -
     assert [s.compaction.boundary for s in steps[-2:]] == ["truncate", "replace"]
     assert steps[-2].event_ids == [] and steps[-2].compaction.tokens_before is None
     assert steps[-1].event_ids == ["evt"] and steps[-1].compaction.tokens_before == 120
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "data"),
+    [
+        ("mouse_move", {"coordinate": [12, 20]}, {"type": "move", "coordinate": [12, 20]}),
+        (
+            "hold_key",
+            {"keys": ["Shift"], "duration": 1.5},
+            {"type": "hold_key", "keys": ["shift"], "duration_ms": 1500},
+        ),
+        (
+            "drag",
+            {"start_coordinate": [25, 30], "coordinate": [700, 800]},
+            {"type": "drag", "coordinate": [25, 30], "to": [700, 800]},
+        ),
+        ("screenshot", {"save_path": "/tmp/a.png"}, {"type": "screenshot"}),
+        ("get_screen_size", {}, {"type": "get_screen_size"}),
+        ("drag", {}, None),
+        ("wait", {"duration": "malformed"}, None),
+        ("click", {"coordinate": [1]}, None),
+        ("unknown", {}, None),
+    ],
+)
+def test_desktop_mcp_retains_native_call_and_converts_only_known_arguments(tool, args, data):
+    b = builder()
+    name = f"mcp__cua-desktop__{tool}"
+    b.add(
+        source="agent",
+        actions=[
+            cli_action(
+                action_id="a",
+                name=name,
+                arguments=args,
+                extensions={ORBIT: {"mcp": {"server": "cua-desktop", "tool": tool}}},
+            )
+        ],
+    )
+    action = AtifTrajectory.from_jsonl(b.build().to_jsonl()).root.steps[0].actions[0]
+    assert (action.name, action.arguments) == (name, args)
+    assert action.canonical.mcp.server_name == "cua-desktop"
+    assert action.canonical.mcp.tool_name == tool
+    if data is None:
+        assert action.canonical.type == "mcp_tool"
+    else:
+        assert action.canonical.extension.namespace == f"{ORBIT}.desktop"
+        assert action.canonical.extension.data == data
