@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 import zstandard
 
+from orbit.core.trajectory import AtifTrajectory
 from orbit.run.harnesses import openclaw_cli
 from orbit.run.harnesses.base import STDOUT_PATH, mirrored_store
 from orbit.run.harnesses.claude_code import ClaudeCodeHarness
@@ -170,7 +171,9 @@ def audit_episode(
     dict[str, Any],
 ]:
     transport = jsonl(episode / "trace.transport.jsonl")
-    trajectory = json.loads((episode / "trajectory.json").read_text())
+    trajectory = AtifTrajectory.from_jsonl(
+        (episode / "trajectory.jsonl").read_bytes()
+    ).root.model_dump(mode="json", exclude_none=True)
     execution = jsonl(episode / "trace.execution.jsonl")
     result = json.loads((episode / "result.json").read_text())
     logs = episode / "logs" / harness
@@ -193,7 +196,7 @@ def audit_episode(
     assert verify_commands and verify_commands[-1]["outcome"] == "succeeded"
     assert result["status"] == "completed"
     assert result["rewards"] and all(value == 1.0 for value in result["rewards"].values())
-    assert trajectory["schema_version"] == "ATIF-v1.8"
+    assert lock["trajectory_schema"] == "ATIF-v2.0"
     assert trajectory["steps"][0]["source"] == "user"
     assert lock["agent"]["harness"] == harness
     assert lock["agent"]["model"] == model
@@ -202,21 +205,12 @@ def audit_episode(
 
 
 def trajectory_mcp_calls(steps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    calls: dict[str, dict[str, Any]] = {}
-    for step in steps:
-        results = {
-            result.get("source_call_id"): result
-            for result in (step.get("observation") or {}).get("results", [])
-        }
-        for call in step.get("tool_calls") or []:
-            mcp = ((call.get("extra") or {}).get("orbit") or {}).get("mcp")
-            if mcp:
-                calls[call["tool_call_id"]] = {
-                    "call": call,
-                    "mcp": mcp,
-                    "result": results.get(call["tool_call_id"]),
-                }
-    return calls
+    return {
+        action["action_id"]: action
+        for step in steps
+        for action in step.get("actions", [])
+        if (action.get("canonical") or {}).get("mcp")
+    }
 
 
 def native_mcp_pairs(native: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -238,7 +232,9 @@ def native_mcp_pairs(native: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def llm_audit_episode(episode: Path, *, requirement: str) -> dict[str, Any]:
     """Use an independent model call to judge the retained canonical evidence."""
     evidence = {
-        "trajectory": json.loads((episode / "trajectory.json").read_text()),
+        "trajectory": AtifTrajectory.from_jsonl(
+            (episode / "trajectory.jsonl").read_bytes()
+        ).model_dump(mode="json", exclude_none=True),
         "result": json.loads((episode / "result.json").read_text()),
         "transport": jsonl(episode / "trace.transport.jsonl"),
         "execution": jsonl(episode / "trace.execution.jsonl"),

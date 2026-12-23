@@ -31,6 +31,12 @@ from functools import partial
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Literal, cast
 
+from atif.v2 import (
+    FinalMetrics,
+    Step,
+    StepMetrics,
+)
+
 from orbit.core.config import RunTimeouts
 from orbit.core.episode import (
     AgentTime,
@@ -110,12 +116,11 @@ from orbit.core.trace import (
     read_jsonl,
 )
 from orbit.core.trajectory import (
-    AtifAgent,
-    AtifFinalMetrics,
-    AtifMetrics,
-    AtifStep,
+    ORBIT,
     AtifTrajectory,
     TrajectoryBuilder,
+    agent_metadata,
+    text_of,
 )
 from orbit.core.verdict import Status, Verdict
 from orbit.run import artifact_files, guestd
@@ -149,6 +154,7 @@ from orbit.run.recording import (
     redact_files,
     scoring_trajectory,
     trajectory_text_blobs,
+    write_trajectory,
 )
 from orbit.run.verification import (
     install_agent_judge,
@@ -1572,7 +1578,7 @@ class EpisodeProtocol:
         index = cursor.round
         assert index is not None and saved is not None
         directory = ctx.run_dir / "validation" / str(index)
-        trajectory = directory / "trajectory.json"
+        trajectory = directory / "trajectory.jsonl"
         artifacts = None
         if ctx.spec.validation_spec.environment_mode is VerificationMode.SEPARATE:
             artifacts = ctx.artifacts.for_validation(directory)
@@ -2087,9 +2093,9 @@ class EpisodeProtocol:
         converted, and write it to the round's ``directory`` for its verifier; marked
         incomplete where the turn's logs were not all ``copied``."""
         trajectory = self._convert_harness_trajectory(ctx, collection_failed=not copied)
-        linked, _ = self._linked_trajectory(ctx, trajectory)
-        path = directory / "trajectory.json"
-        atomic_write_json(path, linked)
+        linked, _ = self._linked_trajectory(ctx, trajectory, consume_tokens=False)
+        path = directory / "trajectory.jsonl"
+        write_trajectory(path, linked)
         return path
 
     async def _validate(
@@ -2325,14 +2331,14 @@ class EpisodeProtocol:
         builder = TrajectoryBuilder(
             trajectory_id=ctx.trajectory_id,
             session_id=ctx.episode_id,
-            agent=AtifAgent(
+            agent=agent_metadata(
                 name=harness.name,
                 version=ctx.agent_version or harness.version(),
                 model_name=ctx.session.model or None,
             ),
         )
         instruction = self._given(ctx.spec.instruction)
-        builder.add(source="user", message=instruction)
+        builder.add(source="user", content=instruction)
         async with SandboxEnv(
             sandbox,
             instruction=instruction,
@@ -2346,7 +2352,7 @@ class EpisodeProtocol:
                     env, ctx.session.model_copy(update={"home": ctx.home})
                 )
         if closing:
-            builder.add(source="agent", message=closing)
+            builder.add(source="agent", content=closing)
         self._persist_trajectory(ctx, builder.build())
         ctx.trajectory_written = True
 
@@ -2496,7 +2502,7 @@ class EpisodeProtocol:
             blobs = trajectory_text_blobs(document, ctx.run_dir, secrets=ctx.secrets)
             for relative, source in blobs:
                 await sandbox.upload_file(str(source), str(root / relative))
-            await sandbox.write_file(str(layout.path(stage, "trajectory.json")), document)
+            await sandbox.write_file(str(layout.path(stage, "trajectory.jsonl")), document)
         await sandbox.write_file(
             str(layout.path(stage, "instruction.md")), ctx.spec.instruction.encode("utf-8")
         )
@@ -3137,7 +3143,7 @@ class EpisodeProtocol:
         trajectory = self._convert_harness_trajectory(ctx, collection_failed=collection_failed)
         self._persist_trajectory(ctx, trajectory)
         ctx.trajectory_written = True
-        orbit = (trajectory.extra or {}).get("orbit") or {}
+        orbit = (trajectory.root.trajectory.extensions or {}).get(ORBIT) or {}
         if (
             ctx.agent_run is not None
             and not orbit.get("incomplete")
@@ -3209,20 +3215,20 @@ class EpisodeProtocol:
         trajectory, links = self._linked_trajectory(ctx, trajectory)
         ctx.trajectory.write_trajectory(trajectory)
         if ctx.transport is not None:
-            for call_id, step_id in links:
+            for call_id, trajectory_id, step_id in links:
                 ctx.transport.append(
                     TrajectoryLink(
                         episode_id=ctx.episode_id,
                         call_id=call_id,
-                        trajectory_id=ctx.trajectory_id,
+                        trajectory_id=trajectory_id,
                         step_id=step_id,
                     ),
                     durable=True,
                 )
 
     def _linked_trajectory(
-        self, ctx: EpisodeContext, trajectory: AtifTrajectory
-    ) -> tuple[AtifTrajectory, list[tuple[str, int]]]:
+        self, ctx: EpisodeContext, trajectory: AtifTrajectory, *, consume_tokens: bool = True
+    ) -> tuple[AtifTrajectory, list[tuple[str, str, int]]]:
         """``trajectory`` redacted, its steps linked to the model calls the transport trace
         observed them make, and those links by call."""
         calls = {
@@ -3233,30 +3239,48 @@ class EpisodeProtocol:
             and record.get("provider_response_id")
             and record.get("call_id")
         }
-        links: list[tuple[str, int]] = []
-        steps = []
-        for step in trajectory.steps:
-            extra = dict(step.extra or {})
-            orbit = dict(extra.get("orbit") or {})
-            call_ids = [
-                calls[native_id]
-                for native_id in orbit.get("native_event_ids", ())
-                if native_id in calls
-            ]
-            if call_ids:
-                orbit["transport_call_ids"] = call_ids
-                extra["orbit"] = orbit
-                updates: dict[str, object] = {"extra": extra}
-                if len(call_ids) == 1:
-                    exact = _exact_token_metrics(ctx.run_dir, call_ids[0])
-                    if exact is not None:
-                        updates["metrics"] = _merge_metrics(step.metrics, exact)
-                step = step.model_copy(update=updates)
-                links.extend((call_id, step.step_id) for call_id in call_ids)
-            steps.append(step)
+        links: list[tuple[str, str, int]] = []
+        entries = []
+        linked: set[str] = set()
+        for entry in trajectory.trajectories:
+            steps = []
+            for step in entry.steps:
+                if step.original_trajectory_id or (step.source != "agent" and not step.compaction):
+                    steps.append(step)
+                    continue
+                extensions = dict(step.extensions or {})
+                orbit = dict(extensions.get(ORBIT) or {})
+                ids = list(step.event_ids)
+                if step.metrics and step.metrics.response_id:
+                    ids.append(step.metrics.response_id)
+                call_ids = list(
+                    dict.fromkeys(
+                        calls[key] for key in ids if key in calls and calls[key] not in linked
+                    )
+                )
+                if call_ids:
+                    linked.update(call_ids)
+                    orbit["transport_call_ids"] = call_ids
+                    extensions[ORBIT] = orbit
+                    updates: dict[str, object] = {"extensions": extensions}
+                    if len(call_ids) == 1:
+                        provider_id = next(key for key in ids if calls.get(key) == call_ids[0])
+                        exact = _exact_token_metrics(
+                            ctx.run_dir, call_ids[0], consume=consume_tokens
+                        )
+                        if exact is not None:
+                            exact = _merge_metrics(step.metrics, exact)
+                        metrics = exact or step.metrics or StepMetrics()
+                        updates["metrics"] = metrics.model_copy(update={"response_id": provider_id})
+                    step = step.model_copy(update=updates)
+                    links.extend(
+                        (call_id, entry.trajectory_id, step.step_id) for call_id in call_ids
+                    )
+                steps.append(step)
+            entries.append(entry.model_copy(update={"steps": steps}))
         trajectory = AtifTrajectory.model_validate(
             Redactor(ctx.secrets, patterns=False).json(
-                trajectory.model_copy(update={"steps": steps}).model_dump(
+                trajectory.model_copy(update={"trajectories": entries}).model_dump(
                     mode="json", exclude_none=True
                 )
             )
@@ -3306,7 +3330,7 @@ class EpisodeProtocol:
             if verify_python is not None:
                 env["ORBIT_VERIFY_PYTHON"] = verify_python
             if trajectory:
-                env["ORBIT_TRAJECTORY_PATH"] = str(layout.path(stage, "trajectory.json"))
+                env["ORBIT_TRAJECTORY_PATH"] = str(layout.path(stage, "trajectory.jsonl"))
             # Judges retry provider failures until this budget runs out, so a verdict is
             # recorded as failed before the phase deadline kills the verifier.
             if ctx.phase_deadline is not None:
@@ -3879,21 +3903,21 @@ def _with_marked_prompts(
     is a parse issue."""
     if not prompts:
         return trajectory
-    steps = list(trajectory.steps)
+    steps = list(trajectory.root.steps)
     found: set[int] = set()
     # In order, as they were given: two may read the same.
     position = 0
     for index, prompt in sorted(prompts.items()):
         for at in range(position, len(steps)):
             step = steps[at]
-            if step.source == "user" and _text(step).strip() == prompt.strip():
-                extra = dict(step.extra or {})
-                extra["orbit"] = {**(extra.get("orbit") or {}), key: index}
-                steps[at] = step.model_copy(update={"extra": extra})
+            if step.source == "user" and text_of(step).strip() == prompt.strip():
+                extra = dict(step.extensions or {})
+                extra[ORBIT] = {**(extra.get(ORBIT) or {}), key: index}
+                steps[at] = step.model_copy(update={"extensions": extra})
                 found.add(index)
                 position = at + 1
                 break
-    trajectory = trajectory.model_copy(update={"steps": steps})
+    trajectory = trajectory.with_root(steps=steps)
     for index in sorted(set(prompts) - found):
         issue = {
             "reason": f"{key}_not_found",
@@ -3901,12 +3925,6 @@ def _with_marked_prompts(
         }
         trajectory = _with_parse_issue(trajectory, issue)
     return trajectory
-
-
-def _text(step: AtifStep) -> str:
-    if isinstance(step.message, str):
-        return step.message
-    return "".join(part.text or "" for part in step.message if part.type == "text")
 
 
 def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajectory:
@@ -3919,17 +3937,17 @@ def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajec
     source = resume.trajectory
     link: dict[str, object] = {
         "episode_id": resume.source.episode_id,
-        "trajectory_id": source.trajectory_id if source is not None else None,
+        "trajectory_id": source.root.trajectory_id if source is not None else None,
     }
     before: int | None = None
     if source is not None:
         # A first episode began the session; a continuation says where its own part
         # began, unless it could not tell.
-        earlier = ((source.extra or {}).get("orbit") or {}).get("resumed_from")
+        earlier = ((source.root.trajectory.extensions or {}).get(ORBIT) or {}).get("resumed_from")
         prior = 0 if earlier is None else earlier.get("native_steps")
-        if prior is not None and len(trajectory.steps) > prior + len(source.steps):
-            end = prior + len(source.steps)
-            if _same_step(trajectory.steps[end - 1], source.steps[-1]):
+        if prior is not None and len(trajectory.root.steps) > prior + len(source.root.steps):
+            end = prior + len(source.root.steps)
+            if _same_step(trajectory.root.steps[end - 1], source.root.steps[-1]):
                 before = end
     if before is None:
         issue = {
@@ -3938,64 +3956,79 @@ def _continued_segment(trajectory: AtifTrajectory, resume: Resume) -> AtifTrajec
         }
         return _with_orbit(_with_parse_issue(trajectory, issue), resumed_from=link)
 
-    steps = [
-        step.model_copy(update={"step_id": index})
-        for index, step in enumerate(trajectory.steps[before:], start=1)
-    ]
-    referenced = {
-        ref.trajectory_id
-        for step in steps
-        for result in (step.observation.results if step.observation else ())
-        for ref in result.subagent_trajectory_ref or ()
-    }
-    subagents = [
-        child
-        for child in trajectory.subagent_trajectories or ()
-        if child.trajectory_id in referenced
-    ]
-    segment = trajectory.model_copy(
-        update={
-            "steps": steps,
-            "subagent_trajectories": subagents or None,
-            "final_metrics": _segment_metrics(steps),
-        }
+    steps = []
+    for index, step in enumerate(trajectory.root.steps[before:], start=1):
+        compaction = step.compaction
+        if compaction and compaction.step_id_start and compaction.step_id_end:
+            # A range crossing the session cut needs the earlier episode for replay.
+            start = compaction.step_id_start - before
+            end = compaction.step_id_end - before
+            compaction = compaction.model_copy(
+                update={
+                    "step_id_start": start if start > 0 else None,
+                    "step_id_end": end if start > 0 else None,
+                }
+            )
+        steps.append(step.model_copy(update={"step_id": index, "compaction": compaction}))
+    root_id = trajectory.root.trajectory_id
+    children = []
+    kept = set()
+    for entry in trajectory.trajectories[1:]:
+        meta = entry.trajectory
+        if meta.parent_trajectory_id == root_id:
+            if meta.parent_step_id is None or meta.parent_step_id <= before:
+                continue
+            meta = meta.model_copy(update={"parent_step_id": meta.parent_step_id - before})
+            entry = entry.model_copy(update={"trajectory": meta})
+        elif meta.parent_trajectory_id not in kept:
+            continue
+        children.append(entry)
+        kept.add(entry.trajectory_id)
+    segment = trajectory.with_root(steps=steps).with_metadata(
+        child_trajectory_ids=[
+            key for key in trajectory.root.trajectory.child_trajectory_ids if key in kept
+        ],
+        final_metrics=_segment_metrics(steps),
     )
+    segment = segment.model_copy(update={"trajectories": [segment.root, *children]})
     return _with_orbit(segment, resumed_from={**link, "native_steps": before})
 
 
-def _same_step(parsed: AtifStep, recorded: AtifStep) -> bool:
-    def calls(step: AtifStep) -> list[str]:
-        return [call.tool_call_id for call in step.tool_calls or ()]
+def _same_step(parsed: Step, recorded: Step) -> bool:
+    def calls(step: Step) -> list[str]:
+        return [call.action_id for call in step.actions]
 
-    return (parsed.source, parsed.message, calls(parsed)) == (
+    return (parsed.source, parsed.content, calls(parsed)) == (
         recorded.source,
-        recorded.message,
+        recorded.content,
         calls(recorded),
     )
 
 
-def _segment_metrics(steps: list[AtifStep]) -> AtifFinalMetrics:
+def _segment_metrics(steps: list[Step]) -> FinalMetrics:
     """Token totals only when every model-backed step reported its usage."""
-    agent = [step for step in steps if step.source == "agent" and step.llm_call_count != 0]
+    agent = [step for step in steps if step.source == "agent"]
     if not agent or any(step.metrics is None for step in agent):
-        return AtifFinalMetrics(total_steps=len(steps))
+        return FinalMetrics(total_steps=len(steps))
 
     def total(name: str) -> int | None:
         values = [getattr(step.metrics, name) for step in agent]
         return None if any(value is None for value in values) else sum(values)
 
-    return AtifFinalMetrics(
-        total_prompt_tokens=total("prompt_tokens"),
-        total_completion_tokens=total("completion_tokens"),
-        total_cached_tokens=total("cached_tokens"),
+    return FinalMetrics(
+        total_input_tokens=total("input_tokens"),
+        total_output_tokens=total("output_tokens"),
+        total_cache_read_tokens=total("cache_read_tokens"),
+        total_cache_write_tokens=total("cache_write_tokens"),
+        total_reasoning_tokens=total("reasoning_tokens"),
         total_steps=len(steps),
     )
 
 
 def _with_orbit(trajectory: AtifTrajectory, **fields: object) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    extra["orbit"] = {**(extra.get("orbit") or {}), **fields}
-    return trajectory.model_copy(update={"extra": extra})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    extra[ORBIT] = {**(extra.get(ORBIT) or {}), **fields}
+    return trajectory.with_metadata(extensions=extra)
 
 
 @contextlib.contextmanager
@@ -4036,22 +4069,24 @@ def _program_failed(error: Exception) -> bool:
 
 
 def _with_parse_issue(trajectory: AtifTrajectory, issue: dict[str, object]) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    orbit = dict(extra.get("orbit") or {})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    orbit = dict(extra.get(ORBIT) or {})
     orbit["parse_issues"] = [*orbit.get("parse_issues", ()), issue]
-    extra["orbit"] = orbit
-    return trajectory.model_copy(update={"extra": extra})
+    extra[ORBIT] = orbit
+    return trajectory.with_metadata(extensions=extra)
 
 
 def _mark_incomplete(trajectory: AtifTrajectory, reason: str) -> AtifTrajectory:
-    extra = dict(trajectory.extra or {})
-    orbit = dict(extra.get("orbit") or {})
+    extra = dict(trajectory.root.trajectory.extensions or {})
+    orbit = dict(extra.get(ORBIT) or {})
     orbit.update(incomplete=True, incomplete_reason=reason)
-    extra["orbit"] = orbit
-    return trajectory.model_copy(update={"extra": extra})
+    extra[ORBIT] = orbit
+    return trajectory.with_metadata(extensions=extra)
 
 
-def _exact_token_metrics(run_dir: Path, call_id: str) -> AtifMetrics | None:
+def _exact_token_metrics(
+    run_dir: Path, call_id: str, *, consume: bool = True
+) -> StepMetrics | None:
     path = run_dir / "logs" / "gateway" / "tokens" / f"{call_id}.json"
     if not path.is_file():
         return None
@@ -4078,36 +4113,37 @@ def _exact_token_metrics(run_dir: Path, call_id: str) -> AtifMetrics | None:
                 "logprobs",
             }
         }
-        metrics = AtifMetrics(
+        metrics = StepMetrics(
             **known,
-            extra={"orbit": extra} if extra else None,
+            extensions={ORBIT: extra} if extra else None,
         )
     except (OSError, TypeError, ValueError) as exc:
         raise TrajectoryConversionError(
             f"invalid exact token evidence for {call_id}: {exc}"
         ) from exc
-    path.unlink()
-    for directory in (path.parent, path.parent.parent):
-        with contextlib.suppress(OSError):
-            directory.rmdir()
+    if consume:
+        path.unlink()
+        for directory in (path.parent, path.parent.parent):
+            with contextlib.suppress(OSError):
+                directory.rmdir()
     return metrics
 
 
 def _merge_metrics(
-    current: AtifMetrics | None,
-    exact: AtifMetrics,
-) -> AtifMetrics:
+    current: StepMetrics | None,
+    exact: StepMetrics,
+) -> StepMetrics:
     if current is None:
         return exact
     values = current.model_dump(exclude_none=True)
     exact_values = exact.model_dump(exclude_none=True)
-    if "extra" in exact_values:
-        values["extra"] = {
-            **(values.get("extra") or {}),
-            **exact_values.pop("extra"),
+    if "extensions" in exact_values:
+        values["extensions"] = {
+            **(values.get("extensions") or {}),
+            **exact_values.pop("extensions"),
         }
     values.update(exact_values)
-    return AtifMetrics.model_validate(values)
+    return StepMetrics.model_validate(values)
 
 
 class _RecordedSandbox:

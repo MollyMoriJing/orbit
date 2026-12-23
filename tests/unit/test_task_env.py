@@ -16,7 +16,11 @@ import pytest
 from orbit.core.env import Observation, StepResult
 from orbit.core.harness import HarnessSession, StepwisePolicy
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifAgent, TrajectoryBuilder
+from orbit.core.trajectory import (
+    ORBIT,
+    TrajectoryBuilder,
+    agent_metadata,
+)
 from orbit.run.envs import SandboxEnv
 from orbit.run.recording import BlobStore
 
@@ -56,7 +60,7 @@ def make_env(tmp_path: Path, sandbox: FakeSandbox, **kwargs: object) -> SandboxE
         sandbox,
         instruction="do the thing",
         trajectory=TrajectoryBuilder(
-            agent=AtifAgent(name="test-policy", version="1"),
+            agent=agent_metadata(name="test-policy", version="1"),
             trajectory_id="trajectory-e",
         ),
         blobs=BlobStore(tmp_path),
@@ -155,8 +159,8 @@ class TestGuards:
         for _ in range(2):
             await env.reset()
             assert (await env.step(CLICK_AND_LOOK)).truncated
-        calls = [call for step in env.trajectory_steps for call in step.tool_calls or ()]
-        assert len({call.tool_call_id for call in calls}) == 4
+        calls = [call for step in env.trajectory_steps for call in step.actions]
+        assert len({call.action_id for call in calls}) == 4
 
     @pytest.mark.asyncio
     async def test_the_step_ceiling_truncates(self, tmp_path: Path) -> None:
@@ -263,19 +267,16 @@ class TestWitnessing:
         )
 
         steps = env.trajectory_steps
-        calls = [call for step in steps for call in step.tool_calls or ()]
-        results = [
-            result
-            for step in steps
-            for result in (step.observation.results if step.observation else ())
-        ]
+        calls = [call for step in steps for call in step.actions]
 
         assert len(steps) == 2
-        assert len(calls) == len(results) == 4
-        assert all(
-            result.source_call_id == call.tool_call_id
-            for call, result in zip(calls, results, strict=True)
-        )
+        assert [a.name for a in calls] == [
+            "orbit__desktop__click",
+            "orbit__desktop__screenshot",
+            "orbit__desktop__type",
+            "orbit__desktop__key",
+        ]
+        assert all(a.output and a.errored is False for a in calls)
 
     @pytest.mark.asyncio
     async def test_screenshots_are_files_not_inlined(self, tmp_path: Path) -> None:
@@ -284,10 +285,10 @@ class TestWitnessing:
         await env.reset()
         await env.step([SHOOT])
 
-        (result,) = env.trajectory_steps[0].observation.results
-        assert isinstance(result.content, list)
-        assert result.content[0].source is not None
-        path = result.content[0].source.path
+        (result,) = env.trajectory_steps[0].actions
+        assert isinstance(result.output, list)
+        assert result.output[0].source is not None
+        path = result.output[0].source.uri
         assert path.startswith("blobs/image/")
         assert (tmp_path / path).is_file()
 
@@ -298,10 +299,10 @@ class TestWitnessing:
         await env.reset()
         await env.step([DesktopAction(type="click", coordinate=(1, 2)), DesktopAction(type="wait")])
 
-        calls = env.trajectory_steps[0].tool_calls
-        assert calls is not None
-        assert [call.extra["orbit"]["accepted"] for call in calls] == [True, False]
-        assert calls[1].extra["orbit"]["rejection"]
+        calls = env.trajectory_steps[0].actions
+        assert [call.errored for call in calls] == [False, True]
+        assert [call.extensions[ORBIT]["accepted"] for call in calls] == [True, False]
+        assert calls[1].extensions[ORBIT]["rejection"]
 
 
 class TestStepwisePolicy:

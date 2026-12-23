@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from orbit.core.trace import DesktopAction
-from orbit.core.trajectory import AtifTrajectory
+from orbit.core.trajectory import AtifTrajectory, text_of
 from orbit.core.verdict import Status
 from orbit.run.episode import run_episode
 from orbit.run.harnesses.builtin import ScriptedPolicyHarness
@@ -67,31 +67,21 @@ async def test_every_step_is_witnessed_by_the_framework(
     )
 
     assert result.verdict.status is Status.COMPLETED, result.verdict.failure
-    trajectory = AtifTrajectory.model_validate_json(
-        (result.run_dir / "trajectory.json").read_text()
-    )
-    agent_steps = [step for step in trajectory.steps if step.source == "agent"]
-    calls = [call for step in agent_steps for call in step.tool_calls or ()]
-    results = [
-        item
-        for step in agent_steps
-        for item in (step.observation.results if step.observation else ())
-    ]
+    trajectory = AtifTrajectory.from_jsonl((result.run_dir / "trajectory.jsonl").read_bytes())
+    agent_steps = [step for step in trajectory.root.steps if step.source == "agent"]
+    results = [item for step in agent_steps for item in step.actions]
 
     # One observation: the one step that asked to see. The other step acted without
     # looking, which is now a thing an agent can choose and the trace can show.
     assert len(agent_steps) == 3
-    assert agent_steps[-1].message.startswith("scripted harness ran 2 step")
-    assert len(calls) == len(results) == 4
+    assert text_of(agent_steps[-1]).startswith("scripted harness ran 2 step")
+    assert len(results) == 4
+    assert all(item.output or item.errored is not None for item in results)
 
     # Screenshots are files referenced by path, never inlined into the trace.
-    screenshot = next(
-        item
-        for item in results
-        if isinstance(item.content, list) and item.content[0].type == "image"
-    )
-    assert screenshot.content[0].source is not None
-    assert (result.run_dir / screenshot.content[0].source.path).is_file()
+    screenshot = next(item for item in results if item.output and item.output[0].type == "image")
+    assert screenshot.output[0].source is not None
+    assert (result.run_dir / screenshot.output[0].source.uri).is_file()
 
     # The harness saw the instruction exactly once, on the first step, between the Run's
     # prefix and suffix, as the trajectory records it.
@@ -99,7 +89,7 @@ async def test_every_step_is_witnessed_by_the_framework(
     given = f"First.\n\n{instruction}" + ("\n" if instruction.endswith("\n") else "\n\n") + "Last."
     assert harness.observations[0].instruction == given
     assert all(o.instruction is None for o in harness.observations[1:])
-    assert trajectory.steps[0].source == "user" and trajectory.steps[0].message == given
+    assert trajectory.root.steps[0].source == "user" and text_of(trajectory.root.steps[0]) == given
 
 
 @pytest.mark.asyncio

@@ -25,17 +25,20 @@ from collections.abc import Sequence
 from hashlib import sha256
 from itertools import count
 
+from atif.v2 import (
+    Action,
+    ContentPart,
+    Step,
+)
+
 from orbit.core.blob import BlobSink
 from orbit.core.env import Observation, StepResult, TaskEnv
 from orbit.core.trace import DesktopAction
 from orbit.core.trajectory import (
-    AtifContentPart,
-    AtifImageSource,
-    AtifObservation,
-    AtifObservationResult,
-    AtifStep,
-    AtifToolCall,
+    ORBIT,
+    ActionResult,
     TrajectoryBuilder,
+    media_source,
 )
 
 __all__ = ["DEFAULT_MAX_STEPS", "DEFAULT_STALL_LIMIT", "SandboxEnv"]
@@ -76,7 +79,7 @@ class SandboxEnv(TaskEnv):
         self._last = Observation(step=0)
 
     @property
-    def trajectory_steps(self) -> tuple[AtifStep, ...]:
+    def trajectory_steps(self) -> tuple[Step, ...]:
         return self._trajectory.steps
 
     async def reset(self) -> Observation:
@@ -119,8 +122,8 @@ class SandboxEnv(TaskEnv):
             else 0
         )
         index = 0
-        calls: list[AtifToolCall] = []
-        results: list[AtifObservationResult] = []
+        calls: list[Action] = []
+        results: list[ActionResult] = []
         screenshot_ref = None
         if wants_screenshot:
             png = await self._sandbox.screenshot()  # type: ignore[attr-defined]
@@ -136,12 +139,12 @@ class SandboxEnv(TaskEnv):
                 rejection = None if accepted else "not dispatched by the guest"
                 index += 1
             calls.append(
-                AtifToolCall(
-                    tool_call_id=call_id,
-                    function_name=f"orbit__desktop__{action.type}",
+                Action(
+                    action_id=call_id,
+                    name=f"orbit__desktop__{action.type}",
                     arguments=action.model_dump(mode="json", exclude_none=True),
-                    extra={
-                        "orbit": {
+                    extensions={
+                        ORBIT: {
                             "normalized_action": action.model_dump(mode="json", exclude_none=True),
                             "accepted": accepted,
                             **({"rejection": rejection} if rejection else {}),
@@ -150,21 +153,21 @@ class SandboxEnv(TaskEnv):
                 )
             )
             if action.type == "screenshot" and screenshot_ref is not None:
-                content: str | list[AtifContentPart] = [
-                    AtifContentPart(
+                content: str | list[ContentPart] = [
+                    ContentPart(
                         type="image",
-                        source=AtifImageSource(media_type="image/png", path=screenshot_ref.path),
+                        source=media_source(screenshot_ref),
                     )
                 ]
             else:
                 content = "accepted" if accepted else rejection or "not dispatched"
-            results.append(AtifObservationResult(source_call_id=call_id, content=content))
+            results.append(ActionResult(action_id=call_id, output=content, errored=not accepted))
 
         self._trajectory.add(
             source="agent",
-            message="",
-            tool_calls=calls,
-            observation=AtifObservation(results=results),
+            content="",
+            actions=calls,
+            results=results,
         )
 
         self.step_index += 1
